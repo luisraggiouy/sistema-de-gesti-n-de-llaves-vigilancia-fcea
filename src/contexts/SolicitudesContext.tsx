@@ -366,13 +366,34 @@ export function SolicitudesProvider({ children }: { children: React.ReactNode })
         });
       }
 
-      // No reemplazar la lista si quedo identica (mismos ids/estados en el mismo
-      // orden). Evita re-renders inutiles del Monitor cada 3s que, entre otras
-      // cosas, sueltan el candado anti-doble-click de las tarjetas y provocan
-      // parpadeo. Comparacion barata por id+estado+campos que cambian al operar.
-      if (!mismaListaSolicitudes(solicitudesRef.current, listaFinal)) {
-        setSolicitudes(listaFinal);
-        solicitudesRef.current = listaFinal;
+      // Fix 2026-11-29 (parpadeo aparece/desaparece/reaparece):
+      // El getFullList de respaldo, con miles de solicitudes, a veces vuelve
+      // con filas FALTANTES del borde por inconsistencia de paginacion bajo
+      // carga. Como antes haciamos setSolicitudes(lista) con TODO lo del
+      // server, esa lista incompleta QUITABA filas que SI existen (y que el
+      // realtime habia pintado bien) -> la tarjeta desaparecia 1-3s y al
+      // siguiente poll reaparecia.
+      //
+      // Las BAJAS reales las propaga el evento realtime 'delete' (que si o si
+      // quita la fila al instante). Por eso el polling/refetch NO debe borrar
+      // filas por su cuenta: solo debe AGREGAR/ACTUALIZAR (upsert). Asi, si un
+      // fetch viene incompleto, conserva las filas que ya teniamos y no parpadea.
+      const porId = new Map<string, SolicitudLlave>();
+      for (const s of solicitudesRef.current) porId.set(s.id, s);
+      for (const s of listaFinal) porId.set(s.id, s); // server pisa con lo mas fresco
+      const merged = Array.from(porId.values());
+      // Mantener el orden del server (-created): primero los que vinieron en
+      // listaFinal (en su orden) y despues los locales que el fetch no trajo.
+      const ordenServer = new Map(listaFinal.map((s, i) => [s.id, i]));
+      merged.sort((a, b) => {
+        const ia = ordenServer.has(a.id) ? ordenServer.get(a.id)! : Number.MAX_SAFE_INTEGER;
+        const ib = ordenServer.has(b.id) ? ordenServer.get(b.id)! : Number.MAX_SAFE_INTEGER;
+        return ia - ib;
+      });
+
+      if (!mismaListaSolicitudes(solicitudesRef.current, merged)) {
+        setSolicitudes(merged);
+        solicitudesRef.current = merged;
       }
       setLastUpdated(new Date());
     } catch (e) {
