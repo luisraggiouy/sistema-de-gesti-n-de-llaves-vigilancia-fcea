@@ -159,6 +159,14 @@ export function SolicitudesProvider({ children }: { children: React.ReactNode })
   // (y no venza el timeout), cargarSolicitudes MANTIENE la version local y no deja
   // que el poll reflote la tarjeta. Clave: id -> { estado, expiraEn }.
   const cambiosEnVueloRef = useRef<Record<string, { estado: string; expiraEn: number }>>({});
+  // Fix 2026-11-29b: ids ELIMINADOS localmente (eliminarSolicitud). El merge del
+  // poll/refetch NO debe re-agregarlos aunque un getFullList incompleto todavia
+  // los devuelva un instante. Clave: id -> expiraEn. TTL corto: cuando el server
+  // ya no lo devuelve de forma estable, deja de hacer falta protegerlo.
+  const eliminadosRecientesRef = useRef<Record<string, number>>({});
+  // ids creados localmente MUY recientes: se conservan si el fetch de respaldo
+  // vino incompleto (paginacion), para no parpadear. TTL corto.
+  const creadosRecientesRef = useRef<Record<string, number>>({});
   // Timeout de seguridad: si el server nunca confirma (p.ej. se perdio el update),
   // a los 15s dejamos de proteger el cambio para no congelar la UI con un estado
   // que quizas nunca se guardo.
@@ -374,26 +382,35 @@ export function SolicitudesProvider({ children }: { children: React.ReactNode })
       // realtime habia pintado bien) -> la tarjeta desaparecia 1-3s y al
       // siguiente poll reaparecia.
       //
-      // Las BAJAS reales las propaga el evento realtime 'delete' (que si o si
-      // quita la fila al instante). Por eso el polling/refetch NO debe borrar
-      // filas por su cuenta: solo debe AGREGAR/ACTUALIZAR (upsert). Asi, si un
-      // fetch viene incompleto, conserva las filas que ya teniamos y no parpadea.
-      const porId = new Map<string, SolicitudLlave>();
-      for (const s of solicitudesRef.current) porId.set(s.id, s);
-      for (const s of listaFinal) porId.set(s.id, s); // server pisa con lo mas fresco
-      const merged = Array.from(porId.values());
-      // Mantener el orden del server (-created): primero los que vinieron en
-      // listaFinal (en su orden) y despues los locales que el fetch no trajo.
-      const ordenServer = new Map(listaFinal.map((s, i) => [s.id, i]));
-      merged.sort((a, b) => {
-        const ia = ordenServer.has(a.id) ? ordenServer.get(a.id)! : Number.MAX_SAFE_INTEGER;
-        const ib = ordenServer.has(b.id) ? ordenServer.get(b.id)! : Number.MAX_SAFE_INTEGER;
-        return ia - ib;
-      });
+      // Reconciliacion correcta (fix 2026-11-29b):
+      //   - El server MANDA: su lista define que filas existen (permite BORRAR).
+      //   - PERO un getFullList puede venir incompleto por paginacion bajo carga
+      //     (miles de filas) y dejar afuera alguna fila que SI existe -> para no
+      //     parpadear, conservamos una fila local ausente SOLO si fue creada
+      //     localmente hace muy poco (creadosRecientesRef).
+      //   - NUNCA re-agregamos una fila ELIMINADA localmente hace poco, aunque el
+      //     fetch incompleto todavia la devuelva (eliminadosRecientesRef).
+      const ahoraMerge = Date.now();
+      for (const k in eliminadosRecientesRef.current) {
+        if (eliminadosRecientesRef.current[k] < ahoraMerge) delete eliminadosRecientesRef.current[k];
+      }
+      for (const k in creadosRecientesRef.current) {
+        if (creadosRecientesRef.current[k] < ahoraMerge) delete creadosRecientesRef.current[k];
+      }
+      const idsServer = new Set(listaFinal.map(s => s.id));
+      // Base = lo que trajo el server (sin lo borrado localmente recien).
+      const resultado: SolicitudLlave[] = listaFinal.filter(s => !eliminadosRecientesRef.current[s.id]);
+      // Agregar filas locales que el server NO trajo PERO son creaciones recientes
+      // (todavia no indexadas por el getFullList) y no fueron borradas.
+      for (const s of solicitudesRef.current) {
+        if (!idsServer.has(s.id) && creadosRecientesRef.current[s.id] && !eliminadosRecientesRef.current[s.id]) {
+          resultado.unshift(s); // reciente -> arriba (orden -created)
+        }
+      }
 
-      if (!mismaListaSolicitudes(solicitudesRef.current, merged)) {
-        setSolicitudes(merged);
-        solicitudesRef.current = merged;
+      if (!mismaListaSolicitudes(solicitudesRef.current, resultado)) {
+        setSolicitudes(resultado);
+        solicitudesRef.current = resultado;
       }
       setLastUpdated(new Date());
     } catch (e) {
@@ -696,7 +713,9 @@ export function SolicitudesProvider({ children }: { children: React.ReactNode })
         ...camposExtra,
       });
       const nueva: SolicitudLlave = { ...solicitud, id: record.id };
+      creadosRecientesRef.current[nueva.id] = Date.now() + 10000; // reciente: no la borra un fetch incompleto
       setSolicitudes(prev => [nueva, ...prev]);
+      solicitudesRef.current = [nueva, ...solicitudesRef.current];
       return nueva;
     } catch (e: any) {
       // Si el server rechaza por schema (400) reintentamos con payload minimo.
@@ -712,7 +731,9 @@ export function SolicitudesProvider({ children }: { children: React.ReactNode })
             registrarError('agregarSolicitud.updateExtras', eExtra);
           }
           const nueva: SolicitudLlave = { ...solicitud, id: record.id };
+          creadosRecientesRef.current[nueva.id] = Date.now() + 10000;
           setSolicitudes(prev => [nueva, ...prev]);
+          solicitudesRef.current = [nueva, ...solicitudesRef.current];
           toast({
             title: 'Solicitud registrada (modo compatibilidad)',
             description:
@@ -831,9 +852,17 @@ export function SolicitudesProvider({ children }: { children: React.ReactNode })
   }, [toast]);
 
   const eliminarSolicitud = useCallback(async (id: string) => {
+    // Marcar como eliminado reciente ANTES de tocar el server: asi, si un
+    // poll/refetch en vuelo trae todavia esta fila (getFullList incompleto o
+    // atrasado), el merge de cargarSolicitudes NO la va a reflotar. TTL 12s.
+    eliminadosRecientesRef.current[id] = Date.now() + 12000;
+    // Por las dudas, que no sobreviva por "creado reciente".
+    delete creadosRecientesRef.current[id];
+    // Quitar del estado y del espejo al instante (UI responde ya).
+    setSolicitudes(prev => prev.filter(s => s.id !== id));
+    solicitudesRef.current = solicitudesRef.current.filter(s => s.id !== id);
     try {
       await pb.collection('solicitudes').delete(id);
-      setSolicitudes(prev => prev.filter(s => s.id !== id));
     } catch (e) {
       console.error('Error eliminando solicitud:', e);
     }
