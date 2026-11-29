@@ -55,7 +55,7 @@ set "PS=%TEMP%\fcea_actualizar_datos_%RANDOM%.ps1"
 >>"%PS%" echo if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 >>"%PS%" echo New-Item -ItemType Directory -Force -Path $tmp ^| Out-Null
 >>"%PS%" echo Info '[2/4] Copiando SOLO los datos del negocio (sin logs ni backups viejos)...'
->>"%PS%" echo ^& robocopy $src $tmp /E /XF logs.db logs.db-wal logs.db-shm data.db.bak_* /XD _backups_arranque _backup_logsdb* /R:1 /W:1 /NFL /NDL /NJH /NJS /NP ^| Out-Null
+>>"%PS%" echo ^& robocopy $src $tmp /E /XF logs.db logs.db-wal logs.db-shm data.db.bak_* /XD backups _backups_arranque _backup_logsdb* .pb_temp_to_delete /R:1 /W:1 /NFL /NDL /NJH /NJS /NP ^| Out-Null
 >>"%PS%" echo $rc = $LASTEXITCODE
 >>"%PS%" echo if ($rc -ge 8) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; Die ('robocopy fallo (codigo '+$rc+'). No se toco el respaldo anterior.') }
 >>"%PS%" echo if (-not (Test-Path (Join-Path $tmp 'data.db'))) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; Die 'La copia no contiene data.db. Abortado (no se toco el respaldo anterior).' }
